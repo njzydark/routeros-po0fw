@@ -32,14 +32,17 @@ RouterOS 直接 POST `https://<API_IPV4>/api/firewall/<token>/add`，body 为空
 2. 在 WinBox / WebFig 的 **System → Scripts** 新建：
 
 - Name：`po0-firewall-whitelist`
-- Policy：`read,write,test`
+- Policy：`read,write,policy,test`
+- Don't Require Permissions：勾选（`dont-require-permissions=yes`）
 - Source：粘贴整个 `.rsc` 文件内容。
 
 也可先上传 `.rsc` 到 Files，再创建命名脚本：
 
 ```routeros
-/system script add name=po0-firewall-whitelist policy=read,write,test source=[/file get "po0-firewall-whitelist.rsc" contents]
+/system script add name=po0-firewall-whitelist policy=read,write,policy,test dont-require-permissions=yes source=[/file get "po0-firewall-whitelist.rsc" contents]
 ```
+
+其中 `policy` 权限用于让脚本在 RouterOS 7 下读写全局变量 `po0FWState`（实现“重复成功保持安静”的状态缓存；缺少该权限仍可正常上报，但每次都会写日志）；`dont-require-permissions=yes` 用于允许 PPP `on-up`、DHCP Client `script` 等事件上下文调用该脚本。
 
 文件是脚本正文，`/import` 只会立即执行一次，不会创建命名脚本或定时任务。更新时编辑现有命名脚本的 Source，或者重新上传文件后执行：
 
@@ -54,19 +57,43 @@ RouterOS 直接 POST `https://<API_IPV4>/api/firewall/<token>/add`，body 为空
 /log print where message~"po0fw"
 ```
 
-4. 创建每 10 分钟运行的定时任务：
+4. 创建周期定时任务（默认每 10 分钟；运营商 CGNAT 出口易飘移时可按需改为 `5m`，避免过短触发 429）：
 
 ```routeros
-/system scheduler add name=po0-fw-refresh start-time=startup interval=10m policy=read,write,test on-event="/system script run po0-firewall-whitelist"
+/system scheduler add name=po0-fw-refresh interval=10m policy=read,write,policy,test on-event="/system script run po0-firewall-whitelist"
 ```
 
-RouterOS 的 `start-time=startup` 配合非零 interval 不保证在启动瞬间执行，因此安装后仍需手动运行一次。若要求重启后立即上报，可以再添加仅启动时触发的任务：
+这里刻意省略 `start-time`，让 RouterOS 以当前时间立即安排 `next-run`，无需重启即可生效；如果给周期任务设 `start-time=startup`，在运行中的路由器上新增后可能要等下次重启才进入调度。若要求重启后立即上报，可以再添加仅启动时触发的任务：
 
 ```routeros
-/system scheduler add name=po0-fw-startup start-time=startup interval=0s policy=read,write,test on-event=":delay 30s; /system script run po0-firewall-whitelist"
+/system scheduler add name=po0-fw-startup start-time=startup interval=0s policy=read,write,policy,test on-event=":delay 30s; /system script run po0-firewall-whitelist"
 ```
 
-WAN 尚未就绪导致启动上报失败时，10 分钟定时任务继续兜底。PPPoE 等 WAN 重连时也可以在现有连接事件脚本中加入 `/system script run po0-firewall-whitelist`；不要覆盖已有事件逻辑。脚本会阻止同一命名脚本并发执行。
+WAN 尚未就绪导致启动上报失败时，周期定时任务会继续兜底。可通过下面命令确认任务已进入调度（关注 `next-run` 和 `run-count`）：
+
+```routeros
+/system scheduler print detail where name~"po0-fw"
+```
+
+5. （可选，推荐）配置网络 / IP 变化时立即触发：
+
+脚本本身是一次性脚本，不会常驻监听接口事件；仅配定时任务时，换 IP 后需等到下一个调度周期。结合事件钩子可在 WAN 重连或换 IP 后立刻刷新（脚本内置并发保护，会阻止同一命名脚本并发执行）：
+
+- **PPPoE 拨号**：在 PPPoE 客户端所用 `/ppp profile` 的 `on-up` 中通过 `:execute` 异步拉起，避免阻塞拨号建立，并延迟 5 秒待默认路由就绪。若该 profile 已有 `on-up` 逻辑请追加而非覆盖；若与其他 PPP/VPN 服务共用 `default`，建议为 PPPoE 单独新建 profile：
+
+```routeros
+/ppp profile set [find where name="default"] on-up=":execute script=\":delay 5s; /system script run po0-firewall-whitelist\""
+```
+
+- **以太网 DHCP WAN**：在对应 `/ip dhcp-client` 的 `script` 中追加（不要覆盖原有逻辑）：
+
+```routeros
+:if ($bound = 1) do={
+    :execute script=":delay 5s; /system script run po0-firewall-whitelist"
+}
+```
+
+- **运营商 CGNAT / 上游光猫拨号**：若 RouterOS WAN 接口拿到的是 `100.64.0.0/10` 或内网地址，公网出口在运营商或光猫侧变化时不会触发路由器接口事件，此时必须保留第 4 步的周期定时任务作为兜底。
 
 ## API 必须走 WAN 直连
 
